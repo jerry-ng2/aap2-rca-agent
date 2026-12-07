@@ -19,6 +19,7 @@ from .bastion_resolver import (
 from .correlator import build_correlation_timeline, fetch_correlated_logs
 from .github_fetcher import GitHubAnalyzer, GitHubAuthenticationError, GitHubClient
 from .job_parser import parse_job_log
+from .k8s_client import K8sClient
 from .log_fetcher import fetch_job_log
 
 logger = logging.getLogger(__name__)
@@ -148,6 +149,28 @@ def load_job_context(
     return path, requested_job_id, context
 
 
+def _step_two_placeholder(
+    job_id: str,
+    job_context: dict[str, Any],
+    reason: str,
+    errors: list[str] | None = None,
+) -> dict[str, Any]:
+    return {
+        "job_id": job_id,
+        "guid": job_context.get("guid", ""),
+        "namespace": job_context.get("namespace", ""),
+        "datasource": "unavailable",
+        "ocp_logs": [],
+        "error_logs": [],
+        "pods_found": [],
+        "warning_events": [],
+        "object_state": [],
+        "skipped": True,
+        "reason": reason,
+        "errors": list(errors or []),
+    }
+
+
 def run_analysis(
     *,
     config: Config,
@@ -171,28 +194,90 @@ def run_analysis(
 
     splunk_errors = config.validate_splunk()
     if splunk_errors:
-        splunk_logs: dict[str, Any] = {
-            "job_id": parsed_job_id,
-            "ocp_logs": [],
-            "error_logs": [],
-            "pods_found": [],
-            "skipped": True,
-            "reason": "; ".join(splunk_errors),
-        }
+        splunk_logs = _step_two_placeholder(
+            parsed_job_id,
+            job_context,
+            "; ".join(splunk_errors),
+        )
     else:
         try:
             splunk_logs = fetch_correlated_logs(config, job_context)
+            splunk_logs.setdefault("datasource", "splunk")
         except Exception as exc:
             logger.warning("[Step 2] Splunk query failed for job_id=%s: %s", parsed_job_id, exc)
-            splunk_logs = {
-                "job_id": parsed_job_id,
-                "ocp_logs": [],
-                "error_logs": [],
-                "pods_found": [],
-                "skipped": True,
-                "reason": f"Splunk is unavailable: {exc}",
-                "errors": [str(exc)],
-            }
+            splunk_logs = _step_two_placeholder(
+                parsed_job_id,
+                job_context,
+                f"Splunk is unavailable: {exc}",
+                [str(exc)],
+            )
+
+    splunk_error_details = [
+        str(error) for error in (splunk_logs.get("errors") or []) if error
+    ]
+    splunk_has_evidence = any(
+        splunk_logs.get(key)
+        for key in ("ocp_logs", "error_logs", "pods_found", "warning_events")
+    )
+    splunk_unavailable = bool(
+        splunk_logs.get("skipped")
+        or (splunk_error_details and not splunk_has_evidence)
+    )
+    if splunk_unavailable:
+        splunk_reason = str(
+            splunk_logs.get("reason")
+            or "; ".join(splunk_error_details)
+            or "Splunk is unavailable"
+        )
+        fallback_errors: list[str] = []
+        fallback_logs: dict[str, Any] | None = None
+        namespace = str(job_context.get("namespace") or "").strip()
+
+        if not namespace:
+            fallback_errors.append(
+                "namespace_missing: Step 1 did not extract a namespace for the failed job"
+            )
+        else:
+            k8s_errors = config.validate_k8s(job_context.get("cluster"))
+            if k8s_errors:
+                fallback_errors.extend(k8s_errors)
+            else:
+                try:
+                    with K8sClient(config, job_context.get("cluster")) as client:
+                        candidate = client.fetch_correlated_evidence(job_context)
+                    if candidate.get("skipped"):
+                        fallback_errors.extend(
+                            candidate.get("errors")
+                            or [str(candidate.get("reason") or "Kubernetes evidence unavailable")]
+                        )
+                    else:
+                        candidate["fallback_reason"] = splunk_reason
+                        fallback_logs = candidate
+                        logger.info(
+                            "[Step 2] Using Kubernetes fallback for job_id=%s cluster=%s",
+                            parsed_job_id,
+                            job_context.get("cluster") or "default",
+                        )
+                except Exception as exc:
+                    logger.warning(
+                        "[Step 2] Kubernetes fallback failed for job_id=%s: %s",
+                        parsed_job_id,
+                        exc,
+                    )
+                    fallback_errors.append(f"Kubernetes fallback failed: {exc}")
+
+        if fallback_logs is not None:
+            splunk_logs = fallback_logs
+        else:
+            reason = f"{splunk_reason}; Kubernetes fallback unavailable"
+            if fallback_errors:
+                reason = f"{reason}: {'; '.join(fallback_errors)}"
+            splunk_logs = _step_two_placeholder(
+                parsed_job_id,
+                job_context,
+                reason,
+                list(splunk_logs.get("errors") or []) + fallback_errors,
+            )
     save_step(analysis_dir, 2, splunk_logs)
 
     correlation = build_correlation_timeline(job_context, splunk_logs)

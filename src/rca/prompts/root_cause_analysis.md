@@ -15,11 +15,14 @@ Read these files from the job’s analysis directory:
 1. `step1_job_context.json` — required job metadata and failed task details.
 2. `step3_correlation.json` — required correlated timeline and pod logs.
 3. `step4_github_fetch_history.json` — required configuration and code context.
-4. `step2_splunk_logs.json` — read only when Step 3 indicates that deeper log
-   investigation is needed.
+4. `step2_splunk_logs.json` — selected log evidence. Read it when Step 3
+   indicates that deeper investigation is needed, and always read it when
+   `datasource` is `k8s_live` to inspect live pod state and Warning events.
 
-If Step 2 is marked `skipped`, treat Splunk evidence as unavailable, do not
-retry it, and continue the synthesis from the remaining artifacts.
+The filename is retained for compatibility even though Step 2 may contain
+Kubernetes fallback evidence. Use `datasource` to distinguish `splunk` from
+`k8s_live`. If Step 2 is marked `skipped`, treat both sources as unavailable,
+do not retry them, and continue the synthesis from the remaining artifacts.
 
 Do not rerun Steps 1–4, fetch the job log again, mutate configuration or
 environment variables, or overwrite the deterministic artifacts. The only
@@ -66,7 +69,8 @@ Do not write the summary file yourself or upload the analysis.
   task duration, retry behavior, and incorrectly evaluated `when` conditions.
 - Correlation analysis: distinguish direct causation from temporal
   correlation. Use GUIDs, namespaces, timestamps, and pod names to connect AAP
-  failures to Splunk events.
+  failures to the selected Step 2 evidence. Treat Kubernetes evidence as a
+  point-in-time live-state view, not as historically retained Splunk logs.
 - GitHub evidence: use only files and paths present in Step 4 or verified
   through GitHub MCP verification. Do not infer a GitHub path.
 
@@ -79,13 +83,16 @@ Populate these summary fields:
   `application_bug`, `infrastructure`, `configuration`, `dependency`,
   `network`, `resource`, `cloud_api`, `secrets`, or `unknown`; a concise
   summary; and `high`, `medium`, or `low` confidence.
-- `evidence`: supporting AAP, Splunk, configuration, or workload evidence.
+- `evidence`: supporting AAP, Splunk, Kubernetes, configuration, or workload
+  evidence. Use `k8s_live` only for evidence sourced from Kubernetes pod
+  state, events, or logs.
   Every entry requires `source`, `timestamp`, and `message`. When `source` is
   `agnosticv_config` or `agnosticd_code`, include `github_path` in
   `owner/repo:path:line` format. If that configuration or code has no event
   timestamp in the artifacts, use an empty string for `timestamp` to indicate
   that the time is unavailable. Never invent an event time.
-- `correlation`: the method and identifiers linking AAP and Splunk evidence.
+- `correlation`: the method and identifiers linking AAP and selected Step 2
+  evidence.
 - `causal_chain`: ordered direct causes and contributing factors, each with a
   one-sentence statement and an `evidence_ref` index into `evidence`.
 - `misidentifications`: only theories genuinely suspected and ruled out, each
