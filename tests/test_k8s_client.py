@@ -110,6 +110,43 @@ users:
         assert client.context_name == "context-a"
 
 
+def test_k8s_client_loads_explicit_context_without_current_context(tmp_path) -> None:
+    kubeconfig = tmp_path / "kubeconfig"
+    kubeconfig.write_text(
+        """
+apiVersion: v1
+kind: Config
+clusters:
+- name: cluster-a
+  cluster:
+    server: https://cluster-a.example.com
+contexts:
+- name: context-a
+  context:
+    cluster: cluster-a
+    user: user-a
+users:
+- name: user-a
+  user:
+    token: test-token
+""".lstrip(),
+        encoding="utf-8",
+    )
+    config = Config.from_env(
+        environment={
+            "RCA_STATE_DIR": str(tmp_path),
+            "KUBECONFIG_PATH": str(kubeconfig),
+            "K8S_CONTEXT": "context-a",
+        }
+    )
+
+    with K8sClient(config) as client:
+        assert client.context_name == "context-a"
+        assert client.core_api.api_client.configuration.host == (
+            "https://cluster-a.example.com"
+        )
+
+
 def test_k8s_client_loads_per_cluster_kubeconfig(tmp_path) -> None:
     kubeconfig = tmp_path / "ocpv06.kubeconfig"
     kubeconfig.write_text(
@@ -214,6 +251,40 @@ def test_fetch_correlated_evidence_collects_state_events_and_logs(tmp_path) -> N
     assert all(
         call.kwargs["limit_bytes"] == MAX_LOG_BYTES_PER_REQUEST for call in calls
     )
+
+
+def test_saturated_log_response_retries_with_smaller_tail_and_keeps_newest(
+    tmp_path,
+) -> None:
+    started = datetime(2026, 11, 18, 10, 0, tzinfo=timezone.utc)
+    core = MagicMock()
+    core.list_namespaced_pod.return_value = SimpleNamespace(
+        items=[_pod("pod-a", created_at=started)]
+    )
+    core.list_namespaced_event.return_value = SimpleNamespace(items=[])
+    requested_tails: list[int] = []
+
+    def read_logs(**kwargs):
+        requested_tails.append(kwargs["tail_lines"])
+        if len(requested_tails) == 1:
+            return "x" * MAX_LOG_BYTES_PER_REQUEST
+        return "2026-11-18T10:03:00Z Error newest failure"
+
+    core.read_namespaced_pod_log.side_effect = read_logs
+
+    result = K8sClient(_config(tmp_path), core_api=core).fetch_correlated_evidence(
+        {
+            "job_id": "123",
+            "namespace": "sandbox-guid-1",
+            "time_window": {},
+        }
+    )
+
+    assert requested_tails == [500, 250]
+    assert result["truncated"] is True
+    assert [line["message"] for line in result["ocp_logs"]] == [
+        "Error newest failure"
+    ]
 
 
 def test_fetch_correlated_evidence_requires_namespace(tmp_path) -> None:
@@ -399,6 +470,44 @@ def test_warning_events_follow_continuation_tokens(tmp_path) -> None:
         "second page",
     ]
     assert core.list_namespaced_event.call_args_list[1].kwargs["_continue"] == "next-page"
+
+
+def test_warning_event_uses_latest_observation_timestamp(tmp_path) -> None:
+    started = datetime(2026, 11, 18, 10, 0, tzinfo=timezone.utc)
+    event = SimpleNamespace(
+        metadata=SimpleNamespace(creation_timestamp=started - timedelta(hours=1)),
+        involved_object=SimpleNamespace(kind="Pod", name="pod-a"),
+        event_time=started - timedelta(hours=1),
+        last_timestamp=started + timedelta(minutes=5),
+        first_timestamp=started - timedelta(hours=1),
+        series=SimpleNamespace(
+            last_observed_time=started + timedelta(minutes=6),
+            count=7,
+        ),
+        reason="BackOff",
+        message="Recurring restart warning",
+        count=0,
+    )
+    core = MagicMock()
+    core.list_namespaced_pod.return_value = SimpleNamespace(items=[])
+    core.list_namespaced_event.return_value = SimpleNamespace(items=[event])
+
+    result = K8sClient(_config(tmp_path), core_api=core).fetch_correlated_evidence(
+        {
+            "job_id": "123",
+            "namespace": "sandbox-guid-1",
+            "time_window": {
+                "started": started.isoformat(),
+                "finished": (started + timedelta(minutes=10)).isoformat(),
+            },
+        }
+    )
+
+    assert len(result["warning_events"]) == 1
+    assert result["warning_events"][0]["timestamp"] == (
+        started + timedelta(minutes=6)
+    ).isoformat()
+    assert result["warning_events"][0]["count"] == 7
 
 
 def test_warning_event_cap_marks_result_truncated(tmp_path) -> None:

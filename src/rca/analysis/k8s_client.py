@@ -19,6 +19,7 @@ MAX_PODS = 50
 MAX_LOG_LINES_PER_CONTAINER = 500
 MAX_TOTAL_LOG_LINES = 5000
 MAX_LOG_BYTES_PER_REQUEST = 256 * 1024
+MAX_LOG_BYTE_RETRIES = 4
 MAX_WARNING_EVENTS = 100
 MAX_WARNING_EVENTS_TO_SCAN = 1000
 MAX_MESSAGE_CHARS = 2000
@@ -48,6 +49,24 @@ def _timestamp(value: Any) -> str:
     if isinstance(value, datetime):
         return _format_timestamp(value)
     return str(value)
+
+
+def _latest_timestamp(*values: Any) -> Any:
+    latest_value = None
+    latest_parsed = None
+    for value in values:
+        parsed = _parse_timestamp(value)
+        if parsed is None:
+            continue
+        if latest_parsed is None or parsed > latest_parsed:
+            latest_value = value
+            latest_parsed = parsed
+    if latest_value is not None:
+        return latest_value
+    for value in values:
+        if value is not None:
+            return value
+    return None
 
 
 def _parse_timestamp(value: Any) -> datetime | None:
@@ -252,7 +271,7 @@ class K8sClient:
                     MAX_LOG_LINES_PER_CONTAINER,
                     MAX_TOTAL_LOG_LINES - total_log_lines,
                 )
-                lines = self._read_container_logs(
+                lines, lines_truncated = self._read_container_logs(
                     namespace=namespace,
                     pod_name=state["pod_name"],
                     container_name=container["name"],
@@ -260,6 +279,7 @@ class K8sClient:
                     tail_lines=current_limit,
                     errors=result["errors"],
                 )
+                result["truncated"] = result["truncated"] or lines_truncated
                 result["ocp_logs"].extend(lines)
                 result["error_logs"].extend(
                     line for line in lines if line.get("level") == "error"
@@ -272,13 +292,16 @@ class K8sClient:
                         MAX_LOG_LINES_PER_CONTAINER,
                         MAX_TOTAL_LOG_LINES - total_log_lines,
                     )
-                    previous_lines = self._read_container_logs(
+                    previous_lines, previous_truncated = self._read_container_logs(
                         namespace=namespace,
                         pod_name=state["pod_name"],
                         container_name=container["name"],
                         previous=True,
                         tail_lines=previous_limit,
                         errors=result["errors"],
+                    )
+                    result["truncated"] = (
+                        result["truncated"] or previous_truncated
                     )
                     result["ocp_logs"].extend(previous_lines)
                     result["error_logs"].extend(
@@ -486,13 +509,18 @@ class K8sClient:
     def _normalize_event(self, event: Any, namespace: str) -> dict[str, Any]:
         metadata = getattr(event, "metadata", None)
         involved = getattr(event, "involved_object", None)
-        timestamp = (
-            getattr(event, "event_time", None)
-            or getattr(event, "last_timestamp", None)
-            or getattr(event, "first_timestamp", None)
-            or getattr(metadata, "creation_timestamp", None)
+        series = getattr(event, "series", None)
+        timestamp = _latest_timestamp(
+            getattr(event, "last_timestamp", None),
+            getattr(series, "last_observed_time", None),
+            getattr(event, "event_time", None),
         )
+        if timestamp is None:
+            timestamp = getattr(event, "first_timestamp", None) or getattr(
+                metadata, "creation_timestamp", None
+            )
         message = str(getattr(event, "message", "") or "")[:MAX_MESSAGE_CHARS]
+        count = getattr(event, "count", None) or getattr(series, "count", 0) or 0
         return {
             "timestamp": _timestamp(timestamp),
             "namespace": namespace,
@@ -502,7 +530,7 @@ class K8sClient:
             "message": message,
             "object_kind": getattr(involved, "kind", None),
             "object_name": getattr(involved, "name", None),
-            "count": int(getattr(event, "count", 0) or 0),
+            "count": int(count),
         }
 
     def _read_container_logs(
@@ -514,25 +542,50 @@ class K8sClient:
         previous: bool,
         tail_lines: int,
         errors: list[str],
-    ) -> list[dict[str, Any]]:
-        try:
-            raw_logs = self.core_api.read_namespaced_pod_log(
-                name=pod_name,
-                namespace=namespace,
-                container=container_name,
-                timestamps=True,
-                tail_lines=tail_lines,
-                limit_bytes=MAX_LOG_BYTES_PER_REQUEST,
-                previous=previous,
-                _request_timeout=REQUEST_TIMEOUT,
+    ) -> tuple[list[dict[str, Any]], bool]:
+        requested_tail = max(1, tail_lines)
+        truncated = False
+        raw_logs: str | bytes | None = None
+        for attempt in range(MAX_LOG_BYTE_RETRIES + 1):
+            try:
+                raw_logs = self.core_api.read_namespaced_pod_log(
+                    name=pod_name,
+                    namespace=namespace,
+                    container=container_name,
+                    timestamps=True,
+                    tail_lines=requested_tail,
+                    limit_bytes=MAX_LOG_BYTES_PER_REQUEST,
+                    previous=previous,
+                    _request_timeout=REQUEST_TIMEOUT,
+                )
+            except Exception as exc:
+                errors.append(
+                    "Log query failed for "
+                    f"{namespace}/{pod_name}/{container_name}"
+                    f"{' (previous)' if previous else ''}: {_api_error(exc)}"
+                )
+                return [], False
+
+            raw_bytes = (
+                raw_logs
+                if isinstance(raw_logs, bytes)
+                else str(raw_logs).encode("utf-8", errors="replace")
             )
-        except Exception as exc:
-            errors.append(
-                "Log query failed for "
-                f"{namespace}/{pod_name}/{container_name}"
-                f"{' (previous)' if previous else ''}: {_api_error(exc)}"
-            )
-            return []
+            if len(raw_bytes) < MAX_LOG_BYTES_PER_REQUEST:
+                break
+
+            truncated = True
+            if requested_tail == 1 or attempt >= MAX_LOG_BYTE_RETRIES:
+                logger.warning(
+                    "Log response for %s/%s/%s%s reached the %d-byte limit",
+                    namespace,
+                    pod_name,
+                    container_name,
+                    " (previous)" if previous else "",
+                    MAX_LOG_BYTES_PER_REQUEST,
+                )
+                break
+            requested_tail = max(1, requested_tail // 2)
 
         if isinstance(raw_logs, bytes):
             raw_logs = raw_logs.decode("utf-8", errors="replace")
@@ -556,4 +609,4 @@ class K8sClient:
                     "previous": previous,
                 }
             )
-        return lines
+        return lines, truncated

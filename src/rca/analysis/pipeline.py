@@ -217,7 +217,13 @@ def _step_two_placeholder(
 def _evidence_has_data(evidence: dict[str, Any]) -> bool:
     return any(
         evidence.get(key)
-        for key in ("ocp_logs", "error_logs", "pods_found", "warning_events")
+        for key in (
+            "ocp_logs",
+            "error_logs",
+            "pods_found",
+            "warning_events",
+            "object_state",
+        )
     )
 
 
@@ -246,7 +252,9 @@ def _fetch_kubernetes_evidence(
         )
         return None, [f"Kubernetes live evidence failed: {exc}"]
 
-    if evidence.get("skipped"):
+    if evidence.get("skipped") or (
+        evidence.get("errors") and not _evidence_has_data(evidence)
+    ):
         return None, list(
             evidence.get("errors")
             or [str(evidence.get("reason") or "Kubernetes evidence unavailable")]

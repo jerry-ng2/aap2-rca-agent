@@ -272,6 +272,53 @@ def test_skipped_kubernetes_result_uses_splunk_fallback(
     assert "permission denied (403)" in artifacts.splunk_logs["fallback_reason"]
 
 
+def test_kubernetes_errors_without_evidence_use_splunk_fallback(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job_log = _job_log(tmp_path)
+    config = Config.from_env(
+        environment={
+            "RCA_STATE_DIR": str(tmp_path),
+            "SPLUNK_HOST": "https://splunk.example.com",
+            "SPLUNK_USERNAME": "user",
+            "SPLUNK_PASSWORD": "password",
+        }
+    )
+
+    class EmptyK8sClient:
+        def __init__(self, *_args):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def fetch_correlated_evidence(self, _job_context):
+            return _step_two_evidence(
+                "k8s_live",
+                ocp_logs=[],
+                error_logs=[],
+                pods_found=[],
+                warning_events=[],
+                object_state=[],
+                errors=["Pod query failed: Kubernetes API request failed (500)"],
+            )
+
+    monkeypatch.setattr(Config, "validate_k8s", lambda self, cluster=None: [])
+    monkeypatch.setattr("rca.analysis.pipeline.K8sClient", EmptyK8sClient)
+    monkeypatch.setattr(
+        "rca.analysis.pipeline.fetch_correlated_logs",
+        lambda *_args: _step_two_evidence("splunk"),
+    )
+
+    artifacts = run_analysis(config=config, job_log=job_log)
+
+    assert artifacts.splunk_logs["datasource"] == "splunk"
+    assert "Pod query failed" in artifacts.splunk_logs["fallback_reason"]
+
+
 def test_missing_namespace_uses_splunk_fallback(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

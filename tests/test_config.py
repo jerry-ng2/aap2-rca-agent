@@ -238,6 +238,41 @@ users:
     ]
 
 
+def test_validate_k8s_accepts_explicit_context_without_current_context(
+    tmp_path: Path,
+) -> None:
+    kubeconfig = tmp_path / "kubeconfig"
+    kubeconfig.write_text(
+        """
+apiVersion: v1
+kind: Config
+clusters:
+- name: cluster-a
+  cluster:
+    server: https://cluster-a.example.com
+contexts:
+- name: context-a
+  context:
+    cluster: cluster-a
+    user: user-a
+users:
+- name: user-a
+  user:
+    token: test-token
+""".lstrip(),
+        encoding="utf-8",
+    )
+
+    assert _config(
+        tmp_path,
+        KUBECONFIG_PATH=str(kubeconfig),
+        K8S_CONTEXT="context-a",
+    ).validate_k8s() == []
+    assert _config(tmp_path, KUBECONFIG_PATH=str(kubeconfig)).validate_k8s() == [
+        "KUBECONFIG_PATH has no current-context and no K8S_CONTEXT is configured"
+    ]
+
+
 def test_validate_k8s_reports_missing_configuration(tmp_path: Path) -> None:
     assert _config(tmp_path).validate_k8s() == [
         "KUBECONFIG_PATH is required for Kubernetes evidence"

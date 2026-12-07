@@ -430,42 +430,44 @@ class Config:
                 ]
             return [f"KUBECONFIG_PATH does not exist: {path}"]
 
-        try:
-            from kubernetes import config as kube_config
-        except ImportError:
-            return ["kubernetes Python package is required for Kubernetes evidence"]
-
-        try:
-            contexts, active_context = kube_config.list_kube_config_contexts(
-                config_file=str(path)
-            )
-        except Exception as exc:
-            source = (
-                "K8S_CLUSTER_KUBECONFIG_MAP"
-                if self.k8s.cluster_kubeconfigs
-                else "KUBECONFIG_PATH"
-            )
-            return [f"{source} could not be loaded: {exc}"]
-
-        selected_context = self.k8s.context_for_cluster(cluster)
-        context_names = {
-            item.get("name")
-            for item in contexts or []
-            if isinstance(item, dict) and item.get("name")
-        }
         source = (
             "the kubeconfig"
             if self.k8s.cluster_kubeconfigs
             else "KUBECONFIG_PATH"
         )
+        try:
+            import yaml
+        except ImportError:
+            return ["PyYAML is required for Kubernetes evidence"]
+
+        try:
+            with path.open(encoding="utf-8") as stream:
+                kubeconfig = yaml.safe_load(stream)
+        except (OSError, yaml.YAMLError) as exc:
+            return [f"{source} could not be parsed: {exc}"]
+
+        if not isinstance(kubeconfig, dict):
+            return [f"{source} does not contain a kubeconfig object"]
+
+        context_names = {
+            item.get("name")
+            for item in (kubeconfig.get("contexts") or [])
+            if isinstance(item, dict) and item.get("name")
+        }
+        selected_context = self.k8s.context_for_cluster(cluster)
+        current_context = kubeconfig.get("current-context")
         if selected_context:
             if selected_context not in context_names:
                 return [
                     f"Kubernetes context '{selected_context}' is not present in "
                     f"{source} for cluster '{cluster or 'default'}'"
                 ]
-        elif not isinstance(active_context, dict) or not active_context.get("name"):
+        elif not current_context:
             return [f"{source} has no current-context and no K8S_CONTEXT is configured"]
+        elif current_context not in context_names:
+            return [
+                f"Kubernetes context '{current_context}' is not present in {source}"
+            ]
         return []
 
     def validate_github(self) -> list[str]:
