@@ -240,7 +240,7 @@ users:
 
 def test_validate_k8s_reports_missing_configuration(tmp_path: Path) -> None:
     assert _config(tmp_path).validate_k8s() == [
-        "KUBECONFIG_PATH is required for Kubernetes fallback"
+        "KUBECONFIG_PATH is required for Kubernetes evidence"
     ]
 
     missing = tmp_path / "missing-kubeconfig"

@@ -421,7 +421,7 @@ class Config:
             path = self.k8s.kubeconfig_path
 
         if path is None:
-            return ["KUBECONFIG_PATH is required for Kubernetes fallback"]
+            return ["KUBECONFIG_PATH is required for Kubernetes evidence"]
         if not path.is_file():
             if self.k8s.cluster_kubeconfigs:
                 return [
@@ -433,7 +433,7 @@ class Config:
         try:
             from kubernetes import config as kube_config
         except ImportError:
-            return ["kubernetes Python package is required for Kubernetes fallback"]
+            return ["kubernetes Python package is required for Kubernetes evidence"]
 
         try:
             contexts, active_context = kube_config.list_kube_config_contexts(

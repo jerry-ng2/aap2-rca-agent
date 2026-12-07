@@ -1,4 +1,4 @@
-"""Kubernetes API fallback for live pod state, events, and container logs."""
+"""Kubernetes API source for live pod state, events, and container logs."""
 
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ FETCH_BUDGET_SECONDS = 120
 
 
 class K8sClientError(RuntimeError):
-    """Kubernetes fallback configuration or client setup failed."""
+    """Kubernetes evidence configuration or client setup failed."""
 
 
 def _format_timestamp(value: datetime) -> str:
@@ -129,7 +129,7 @@ class K8sClient:
 
         kubeconfig_path = config.k8s.kubeconfig_for_cluster(cluster)
         if kubeconfig_path is None:
-            raise K8sClientError("KUBECONFIG_PATH is required for Kubernetes fallback")
+            raise K8sClientError("KUBECONFIG_PATH is required for Kubernetes evidence")
 
         client_configuration = client.Configuration()
         try:

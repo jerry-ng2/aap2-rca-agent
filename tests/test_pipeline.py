@@ -139,15 +139,39 @@ def test_cost_estimate_skipped_without_token(tmp_path) -> None:
     assert "REPORTING_MCP_TOKEN" in artifacts.cost_estimate["reason"]
 
 
-def test_splunk_validation_failure_uses_kubernetes_fallback(
+def _step_two_evidence(datasource: str, **overrides) -> dict:
+    evidence = {
+        "job_id": "123",
+        "namespace": "sandbox-guid-1",
+        "datasource": datasource,
+        "ocp_logs": [{"message": "pod failure", "timestamp": "2026-11-18T10:03:00Z"}],
+        "error_logs": [],
+        "pods_found": [{"pod_name": "pod-a", "namespace": "sandbox-guid-1"}],
+        "warning_events": [],
+        "object_state": [],
+        "errors": [],
+        "skipped": False,
+    }
+    evidence.update(overrides)
+    return evidence
+
+
+def test_kubernetes_is_primary_when_splunk_is_configured(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     job_log = _job_log(tmp_path)
-    config = Config.from_env(environment={"RCA_STATE_DIR": str(tmp_path)})
+    config = Config.from_env(
+        environment={
+            "RCA_STATE_DIR": str(tmp_path),
+            "SPLUNK_HOST": "https://splunk.example.com",
+            "SPLUNK_USERNAME": "user",
+            "SPLUNK_PASSWORD": "password",
+        }
+    )
     calls = []
 
     class FakeK8sClient:
-        def __init__(self, config, cluster):
+        def __init__(self, _config, cluster):
             calls.append(cluster)
 
         def __enter__(self):
@@ -156,31 +180,26 @@ def test_splunk_validation_failure_uses_kubernetes_fallback(
         def __exit__(self, *_args):
             return None
 
-        def fetch_correlated_evidence(self, job_context):
-            return {
-                "job_id": "123",
-                "namespace": job_context["namespace"],
-                "datasource": "k8s_live",
-                "ocp_logs": [],
-                "error_logs": [],
-                "pods_found": [],
-                "warning_events": [],
-                "object_state": [],
-                "errors": [],
-                "skipped": False,
-            }
+        def fetch_correlated_evidence(self, _job_context):
+            return _step_two_evidence("k8s_live")
+
+    def unexpected_splunk(*_args):
+        raise AssertionError("Splunk fallback should not run")
 
     monkeypatch.setattr(Config, "validate_k8s", lambda self, cluster=None: [])
+    monkeypatch.setattr(
+        "rca.analysis.pipeline.fetch_correlated_logs", unexpected_splunk
+    )
     monkeypatch.setattr("rca.analysis.pipeline.K8sClient", FakeK8sClient)
 
     artifacts = run_analysis(config=config, job_log=job_log)
 
     assert calls == ["cluster-a"]
     assert artifacts.splunk_logs["datasource"] == "k8s_live"
-    assert "SPLUNK_HOST is required" in artifacts.splunk_logs["fallback_reason"]
+    assert "fallback_reason" not in artifacts.splunk_logs
 
 
-def test_skipped_splunk_result_uses_kubernetes_fallback(
+def test_missing_kubernetes_configuration_uses_splunk_fallback(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     job_log = _job_log(tmp_path)
@@ -193,137 +212,88 @@ def test_skipped_splunk_result_uses_kubernetes_fallback(
         }
     )
 
-    class FakeK8sClient:
-        def __init__(self, *_args):
-            pass
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *_args):
-            return None
-
-        def fetch_correlated_evidence(self, _job_context):
-            return {
-                "job_id": "123",
-                "datasource": "k8s_live",
-                "ocp_logs": [],
-                "error_logs": [],
-                "pods_found": [],
-                "warning_events": [],
-                "object_state": [],
-                "errors": [],
-                "skipped": False,
-            }
-
-    monkeypatch.setattr(Config, "validate_k8s", lambda self, cluster=None: [])
+    monkeypatch.setattr(
+        Config,
+        "validate_k8s",
+        lambda self, cluster=None: ["KUBECONFIG_PATH is required for Kubernetes evidence"],
+    )
     monkeypatch.setattr(
         "rca.analysis.pipeline.fetch_correlated_logs",
-        lambda *_args: {
-            "job_id": "123",
-            "skipped": True,
-            "reason": "Splunk query timed out",
-            "ocp_logs": [],
-            "error_logs": [],
-            "pods_found": [],
-        },
+        lambda *_args: _step_two_evidence("splunk"),
     )
-    monkeypatch.setattr("rca.analysis.pipeline.K8sClient", FakeK8sClient)
-
-    artifacts = run_analysis(config=config, job_log=job_log)
-
-    assert artifacts.splunk_logs["datasource"] == "k8s_live"
-    assert artifacts.splunk_logs["fallback_reason"] == "Splunk query timed out"
-
-
-def test_splunk_auth_error_without_evidence_uses_kubernetes_fallback(
-    tmp_path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    job_log = _job_log(tmp_path)
-    config = Config.from_env(
-        environment={
-            "RCA_STATE_DIR": str(tmp_path),
-            "SPLUNK_HOST": "https://splunk.example.com",
-            "SPLUNK_USERNAME": "user",
-            "SPLUNK_PASSWORD": "password",
-        }
-    )
-
-    class FakeK8sClient:
-        def __init__(self, *_args):
-            pass
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *_args):
-            return None
-
-        def fetch_correlated_evidence(self, _job_context):
-            return {
-                "job_id": "123",
-                "datasource": "k8s_live",
-                "ocp_logs": [],
-                "error_logs": [],
-                "pods_found": [],
-                "warning_events": [],
-                "object_state": [],
-                "errors": [],
-                "skipped": False,
-            }
-
-    monkeypatch.setattr(Config, "validate_k8s", lambda self, cluster=None: [])
-    monkeypatch.setattr(
-        "rca.analysis.pipeline.fetch_correlated_logs",
-        lambda *_args: {
-            "job_id": "123",
-            "datasource": "splunk",
-            "ocp_logs": [],
-            "error_logs": [],
-            "pods_found": [],
-            "errors": ["Namespace query failed: HTTP Error 403: Forbidden"],
-        },
-    )
-    monkeypatch.setattr("rca.analysis.pipeline.K8sClient", FakeK8sClient)
-
-    artifacts = run_analysis(config=config, job_log=job_log)
-
-    assert artifacts.splunk_logs["datasource"] == "k8s_live"
-    assert "HTTP Error 403" in artifacts.splunk_logs["fallback_reason"]
-
-
-def test_successful_splunk_query_does_not_use_kubernetes(
-    tmp_path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    job_log = _job_log(tmp_path)
-    config = Config.from_env(
-        environment={
-            "RCA_STATE_DIR": str(tmp_path),
-            "SPLUNK_HOST": "https://splunk.example.com",
-            "SPLUNK_USERNAME": "user",
-            "SPLUNK_PASSWORD": "password",
-        }
-    )
-
-    class UnexpectedK8sClient:
-        def __init__(self, *_args):
-            raise AssertionError("Kubernetes fallback should not run")
-
-    monkeypatch.setattr(
-        "rca.analysis.pipeline.fetch_correlated_logs",
-        lambda *_args: {
-            "job_id": "123",
-            "ocp_logs": [],
-            "error_logs": [],
-            "pods_found": [],
-        },
-    )
-    monkeypatch.setattr("rca.analysis.pipeline.K8sClient", UnexpectedK8sClient)
 
     artifacts = run_analysis(config=config, job_log=job_log)
 
     assert artifacts.splunk_logs["datasource"] == "splunk"
-    assert artifacts.splunk_logs.get("skipped") is None
+    assert "KUBECONFIG_PATH" in artifacts.splunk_logs["fallback_reason"]
+
+
+def test_skipped_kubernetes_result_uses_splunk_fallback(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job_log = _job_log(tmp_path)
+    config = Config.from_env(
+        environment={
+            "RCA_STATE_DIR": str(tmp_path),
+            "SPLUNK_HOST": "https://splunk.example.com",
+            "SPLUNK_USERNAME": "user",
+            "SPLUNK_PASSWORD": "password",
+        }
+    )
+
+    class ForbiddenK8sClient:
+        def __init__(self, *_args):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def fetch_correlated_evidence(self, _job_context):
+            return _step_two_evidence(
+                "k8s_live",
+                skipped=True,
+                reason="Kubernetes evidence unavailable",
+                errors=["Kubernetes API permission denied (403): Forbidden"],
+            )
+
+    monkeypatch.setattr(Config, "validate_k8s", lambda self, cluster=None: [])
+    monkeypatch.setattr("rca.analysis.pipeline.K8sClient", ForbiddenK8sClient)
+    monkeypatch.setattr(
+        "rca.analysis.pipeline.fetch_correlated_logs",
+        lambda *_args: _step_two_evidence("splunk"),
+    )
+
+    artifacts = run_analysis(config=config, job_log=job_log)
+
+    assert artifacts.splunk_logs["datasource"] == "splunk"
+    assert "permission denied (403)" in artifacts.splunk_logs["fallback_reason"]
+
+
+def test_missing_namespace_uses_splunk_fallback(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job_log = _job_log(tmp_path, namespace="")
+    config = Config.from_env(
+        environment={
+            "RCA_STATE_DIR": str(tmp_path),
+            "SPLUNK_HOST": "https://splunk.example.com",
+            "SPLUNK_USERNAME": "user",
+            "SPLUNK_PASSWORD": "password",
+        }
+    )
+
+    monkeypatch.setattr(
+        "rca.analysis.pipeline.fetch_correlated_logs",
+        lambda *_args: _step_two_evidence("splunk"),
+    )
+
+    artifacts = run_analysis(config=config, job_log=job_log)
+
+    assert artifacts.splunk_logs["datasource"] == "splunk"
+    assert artifacts.splunk_logs["fallback_reason"].startswith("namespace_missing:")
 
 
 def test_both_sources_unavailable_preserves_degraded_result(
@@ -334,7 +304,7 @@ def test_both_sources_unavailable_preserves_degraded_result(
     monkeypatch.setattr(
         Config,
         "validate_k8s",
-        lambda self, cluster=None: ["KUBECONFIG_PATH is required for Kubernetes fallback"],
+        lambda self, cluster=None: ["KUBECONFIG_PATH is required for Kubernetes evidence"],
     )
 
     artifacts = run_analysis(config=config, job_log=job_log)
@@ -345,7 +315,7 @@ def test_both_sources_unavailable_preserves_degraded_result(
     assert "KUBECONFIG_PATH is required" in artifacts.splunk_logs["reason"]
 
 
-def test_kubernetes_permission_failure_preserves_degraded_result(
+def test_kubernetes_permission_failure_and_splunk_unavailable_preserve_degraded_result(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     job_log = _job_log(tmp_path)
@@ -362,18 +332,12 @@ def test_kubernetes_permission_failure_preserves_degraded_result(
             return None
 
         def fetch_correlated_evidence(self, _job_context):
-            return {
-                "job_id": "123",
-                "datasource": "k8s_live",
-                "skipped": True,
-                "reason": "Kubernetes evidence unavailable",
-                "errors": ["Kubernetes API permission denied (403): Forbidden"],
-                "ocp_logs": [],
-                "error_logs": [],
-                "pods_found": [],
-                "warning_events": [],
-                "object_state": [],
-            }
+            return _step_two_evidence(
+                "k8s_live",
+                skipped=True,
+                reason="Kubernetes evidence unavailable",
+                errors=["Kubernetes API permission denied (403): Forbidden"],
+            )
 
     monkeypatch.setattr(Config, "validate_k8s", lambda self, cluster=None: [])
     monkeypatch.setattr("rca.analysis.pipeline.K8sClient", ForbiddenK8sClient)
@@ -383,4 +347,4 @@ def test_kubernetes_permission_failure_preserves_degraded_result(
     assert artifacts.splunk_logs["skipped"] is True
     assert artifacts.splunk_logs["datasource"] == "unavailable"
     assert "permission denied (403)" in artifacts.splunk_logs["reason"]
-    assert "permission denied (403)" in artifacts.splunk_logs["errors"][-1]
+    assert "SPLUNK_HOST is required" in artifacts.splunk_logs["reason"]

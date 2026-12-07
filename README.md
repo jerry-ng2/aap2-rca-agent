@@ -22,13 +22,13 @@ flowchart TD
     Prefilter --> Analysis[Bounded parallel Python analysis]
     subgraph PerJob[Per-job analysis]
       Parse[Parse AAP job log]
-      Splunk[Query Splunk or Kubernetes fallback]
+      LiveEvidence[Query Kubernetes API, falling back to Splunk]
       Correlation[Build correlation timeline]
       GitHub[Fetch AgnosticV config and AgnosticD code]
       Cost[Step 4c: estimate failure cost from similar successful provisions]
       Synthesis[Agent SDK investigates and returns structured summary]
       Upload[Upload analysis to Jumpbox]
-      Parse --> Splunk --> Correlation --> GitHub --> Cost --> Synthesis --> Upload
+      Parse --> LiveEvidence --> Correlation --> GitHub --> Cost --> Synthesis --> Upload
     end
     Analysis --> Parse
     ReportingDB[(Reporting database<br/>reporting-db-prod MCP server)]
@@ -131,17 +131,19 @@ Important settings include:
 
 - `SOURCE_DB_*` for the AAP source and results tables.
 - `JOB_LOGS_DIR`, `REMOTE_HOST`, and `REMOTE_DIR` for job-log retrieval.
-- `SPLUNK_*` and `GITHUB_TOKEN` for deterministic enrichment.
+- `SPLUNK_*` for fallback historical log evidence and `GITHUB_TOKEN` for
+  deterministic enrichment.
 - `REPORTING_MCP_TOKEN` (and optional `REPORTING_MCP_URL`) for the Step 4c cost
   estimate against the reporting database. Without a token the step is recorded
   as skipped. The Helm deployment does not set it by default.
   `rca-analyze setup` reports whether it is set but does not fail without it.
 - `KUBECONFIG_PATH` or `K8S_CLUSTER_KUBECONFIG_MAP`, optional `K8S_CONTEXT`,
   and optional `K8S_CLUSTER_CONTEXT_MAP` for the Kubernetes live-evidence
-  fallback used when Splunk is unavailable. `K8S_CLUSTER_KUBECONFIG_MAP` is a
-  JSON object from AAP cluster names to kubeconfig paths and takes precedence
-  over `KUBECONFIG_PATH` when non-empty; `K8S_CLUSTER_CONTEXT_MAP` maps the
-  same cluster names to kubeconfig context names.
+  source, which is queried first. Splunk is used only when Kubernetes is
+  unavailable. `K8S_CLUSTER_KUBECONFIG_MAP` is a JSON object from AAP cluster
+  names to kubeconfig paths and takes precedence over `KUBECONFIG_PATH` when
+  non-empty; `K8S_CLUSTER_CONTEXT_MAP` maps the same cluster names to
+  kubeconfig context names.
 - `JUMPBOX_URI` for uploading completed analysis when using a direct SSH target.
 - Optional `SSH_JUMPBOX_ALIAS` to route uploads through a host configured in
   `~/.ssh/config` (the Helm cluster deployment uses `ci-jumpbox`). When set,
@@ -311,17 +313,18 @@ The chart creates the credential Secrets by default. Set `secrets.create: false`
 when they already exist in the namespace and are managed outside the chart, for
 example by GitOps; the CronJob still reads them by the names in `secrets.names`.
 
-Kubernetes fallback is disabled by default. Set `k8s.enabled: true` and provide
-an existing Secret through `k8s.existingSecret` containing the kubeconfig under
-`k8s.kubeconfigKey`. The chart mounts it read-only at `k8s.mountPath` and sets
-`KUBECONFIG_PATH`. Configure `k8s.context` as the default context and
-`k8s.clusterContexts` as a cluster-to-context mapping when jobs span multiple
-clusters. When `k8s.clusterContexts` is non-empty, every cluster being analyzed
-must be mapped so the fallback cannot query the wrong cluster. The supplied
-credentials need read access to pods, pod logs, and events in the target
-sandbox namespaces. Use a self-contained kubeconfig with embedded certificates
-or token credentials; exec-based authentication plugins require their binary
-to be present in the image.
+Kubernetes live evidence is disabled by default; when disabled, Step 2 uses
+Splunk. Set `k8s.enabled: true` and provide an existing Secret through
+`k8s.existingSecret` containing the kubeconfig under `k8s.kubeconfigKey`. The
+chart mounts it read-only at `k8s.mountPath` and sets `KUBECONFIG_PATH`.
+Configure `k8s.context` as the default context and `k8s.clusterContexts` as a
+cluster-to-context mapping when jobs span multiple clusters. When
+`k8s.clusterContexts` is non-empty, every cluster being analyzed must be mapped
+so the live-evidence client cannot query the wrong cluster. The supplied
+credentials need read access to pods, pod logs, and events in the target sandbox
+namespaces. Use a self-contained kubeconfig with embedded certificates or token
+credentials; exec-based authentication plugins require their binary to be
+present in the image.
 
 For a multi-key Secret containing one kubeconfig per cluster, set
 `k8s.clusterKubeconfigs` to a cluster-to-key mapping instead of

@@ -15,16 +15,18 @@ Read these files from the job’s analysis directory:
 1. `step1_job_context.json` — required job metadata and failed task details.
 2. `step3_correlation.json` — required correlated timeline and pod logs.
 3. `step4_github_fetch_history.json` — required configuration and code context.
-4. `step2_splunk_logs.json` — selected log evidence. Read it when Step 3
-   indicates that deeper investigation is needed, and always read it when
-   `datasource` is `k8s_live` to inspect live pod state and Warning events.
+4. `step2_splunk_logs.json` — selected evidence. Kubernetes live state is the
+   primary source; Splunk is the fallback. Read it when Step 3 indicates that
+   deeper investigation is needed, and always read it when `datasource` is
+   `k8s_live` to inspect live pod state and Warning events.
 5. `step4c_cost_estimate.json` — optional. A deterministic, SQL-derived estimate
    of what the failing provision cost.
 
 The filename is retained for compatibility even though Step 2 may contain
-Kubernetes fallback evidence. Use `datasource` to distinguish `splunk` from
-`k8s_live`. If Step 2 is marked `skipped`, treat both sources as unavailable,
-do not retry them, and continue the synthesis from the remaining artifacts.
+Kubernetes primary evidence or Splunk fallback evidence. Use `datasource` to
+distinguish `k8s_live` from `splunk`. If Step 2 is marked `skipped`, treat both
+sources as unavailable, do not retry them, and continue the synthesis from the
+remaining artifacts.
 
 Step 4c cost estimate: when the file exists, is not marked `skipped`, and its
 `estimate` is not null, mention
